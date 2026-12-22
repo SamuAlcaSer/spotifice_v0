@@ -7,6 +7,7 @@ from metadata import identify
 
 from gst_player import GstPlayer
 
+from .authutil import make_users_file
 from .icetest import IceTestCase
 
 MEDIA = Path('test/media')
@@ -22,6 +23,7 @@ class TestRender(IceTestCase):
         provider_props = {
             'Spotifice.MediaProviderAdapter.Endpoints': f'tcp -p {self.provider_port}',
             'Spotifice.MediaProvider.Content': str(MEDIA),
+            'Spotifice.MediaProvider.UsersFile': str(make_users_file(self)),
             'Spotifice.MediaProvider.Identity': self.provider_identity
         }
         provider_strprx = f'{self.provider_identity}:tcp -p {self.provider_port} -t 500'
@@ -39,11 +41,15 @@ class TestRender(IceTestCase):
         self.create_server(render_main, render_props, player)
 
         self.provider = self.create_proxy(provider_strprx, Spotifice.MediaProviderPrx)
-        self.music_lib = self.stream_mngr = self.provider
+        self.music_lib = self.provider
         self.sut = self.create_proxy(render_strprx, Spotifice.MediaRenderPrx)
 
+    def authenticate(self, username='user', password='secret'):
+        return self.provider.authenticate(self.sut, username, password)
+
     def bind(self):
-        self.sut.bind_media_provider(self.provider)
+        self.session = self.authenticate()
+        self.sut.bind_media_provider(self.provider, self.session)
 
 
 class PlaybackTestsBase(TestRender):
@@ -93,3 +99,70 @@ class PlaybackTestsBase(TestRender):
         self.sut.load_track(identify(MEDIA / '2s.mp3'))
 
         self.assertEqual(self.sut.get_current_track().id, identify(MEDIA / '2s.mp3'))
+
+
+# --- Autenticación y sesiones (ejercicio 3) ---
+
+class SessionTestsBase(TestRender):
+    def test_bind_without_stream_manager(self):
+        with self.assertRaises(Spotifice.BadReference):
+            self.sut.bind_media_provider(self.provider, None)
+
+    def test_bind_without_provider(self):
+        session = self.authenticate()
+
+        with self.assertRaises(Spotifice.BadReference):
+            self.sut.bind_media_provider(None, session)
+
+    def test_bind_with_a_closed_session(self):
+        session = self.authenticate()
+        session.close()
+
+        with self.assertRaises(Spotifice.BadReference):
+            self.sut.bind_media_provider(self.provider, session)
+
+    def test_failed_bind_does_not_bind(self):
+        with self.assertRaises(Spotifice.BadReference):
+            self.sut.bind_media_provider(self.provider, None)
+
+        with self.assertRaises(Spotifice.BadReference) as cm:
+            self.sut.play()
+
+        self.assertEqual(cm.exception.reason, "No MediaProvider bound")
+
+    def test_play_after_closing_the_session(self):
+        self.bind()
+        self.sut.load_track(identify(MEDIA / '2s.mp3'))
+
+        self.session.close()
+
+        with self.assertRaises(Spotifice.BadReference):
+            self.sut.play()
+
+    def test_stop_after_closing_the_session(self):
+        self.bind()
+        self.sut.load_track(identify(MEDIA / '4s.mp3'))
+        self.sut.play()
+
+        self.session.close()
+
+        self.sut.stop()
+
+    def test_unbind_after_closing_the_session(self):
+        self.bind()
+        self.session.close()
+
+        self.sut.unbind_media_provider()
+
+        with self.assertRaises(Spotifice.BadReference) as cm:
+            self.sut.play()
+
+        self.assertEqual(cm.exception.reason, "No MediaProvider bound")
+
+    def test_play_after_unbind(self):
+        self.bind()
+        self.sut.load_track(identify(MEDIA / '2s.mp3'))
+        self.sut.unbind_media_provider()
+
+        with self.assertRaises(Spotifice.BadReference):
+            self.sut.play()

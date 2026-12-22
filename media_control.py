@@ -5,7 +5,7 @@ from time import sleep
 
 import Ice
 
-Ice.loadSlice(f'-I{Ice.getSliceDir()} spotifice_v0.ice')
+Ice.loadSlice(f'-I{Ice.getSliceDir()} spotifice_v3.ice')
 import Spotifice  # type: ignore # noqa: E402
 
 
@@ -39,10 +39,16 @@ def main(ic):
         print("No tracks found.")
         return
 
-    print(f"Requesting info for track {tracks[0].id}")
-    print(f"Track title: {tracks[0].title}")
+    try:
+        provider.authenticate(render, 'user', 'wrong-password')
+    except Spotifice.AuthError as e:
+        print(f"Authentication rejected (as expected): {e.reason}")
 
-    render.bind_media_provider(provider)
+    stream_mng = provider.authenticate(render, 'user', 'secret')
+    info = stream_mng.get_user_info()
+    print(f"Authenticated as {info.fullname} <{info.email}>")
+
+    render.bind_media_provider(provider, stream_mng)
     render.stop()
 
     print("Loading track into MediaRender...")
@@ -51,10 +57,10 @@ def main(ic):
     sleep(5)  # Let it play for 5 seconds
 
     render.stop()
-    render.load_track(tracks[1].id)
-    render.play()
+    render.unbind_media_provider()
 
-    # track 1 continues playing...
+    stream_mng.close()
+    print("Session closed")
 
 
 if __name__ == '__main__':
