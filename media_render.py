@@ -14,7 +14,7 @@ from Ice import identityToString as id2str
 
 from gst_player import GstPlayer
 
-Ice.loadSlice(f'-I{Ice.getSliceDir()} spotifice_v3.ice')
+Ice.loadSlice(f'-I{Ice.getSliceDir()} spotifice_v4.ice')
 import Spotifice  # type: ignore # noqa: E402
 
 logging.basicConfig(level=logging.INFO)
@@ -22,11 +22,17 @@ logger = logging.getLogger("MediaRender")
 
 
 class MediaRenderI(Spotifice.MediaRender):
-    def __init__(self, player):
+    def __init__(self, player, renew_secs=60):
         self.player = player
         self.provider = None
         self.stream_manager = None  # SecureStreamManager: la sesión autenticada
         self.current_track = None
+
+        # Hilo que renueva la sesión mientras el render esté vinculado
+        self.renew_secs = renew_secs
+        self.stop_renewing = threading.Event()
+        self.renewer = threading.Thread(target=self.renew_session_periodically, daemon=True)
+        self.renewer.start()
 
     def ensure_player_stopped(self):
         if self.player.is_playing():
@@ -35,6 +41,28 @@ class MediaRenderI(Spotifice.MediaRender):
     def ensure_provider_bound(self):
         if not self.provider:
             raise Spotifice.BadReference(reason="No MediaProvider bound")
+
+    # --- Renovación de la sesión (lease) ---
+
+    def renew_session_periodically(self):
+        while not self.stop_renewing.wait(self.renew_secs):
+            manager = self.stream_manager
+            if manager is None:
+                continue  # no está vinculado: no hay nada que renovar
+
+            try:
+                manager.renew()
+            except Ice.ObjectNotExistException:
+                logger.warning("Session expired or closed: unbinding MediaProvider")
+                self.unbind_media_provider()
+            except Ice.CommunicatorDestroyedException:
+                break
+            except Exception as e:
+                logger.warning(f"Could not renew the session: {e}")
+
+    def shutdown(self):
+        self.stop_renewing.set()
+        self.renewer.join(2)
 
     # --- RenderConnectivity ---
 
@@ -128,9 +156,10 @@ class MediaRenderI(Spotifice.MediaRender):
             logger.critical(e)
 
     def stop(self, current=None):
-        if self.stream_manager:
+        manager = self.stream_manager
+        if manager:
             try:
-                self.stream_manager.close_stream()
+                manager.close_stream()
             except Ice.ObjectNotExistException:
                 logger.info("Session already closed")
 
@@ -152,11 +181,12 @@ def shutdown_on_interrupt(ic):
 def main(ic, player):
     shutdown_on_interrupt(ic)
 
-    servant = MediaRenderI(player)
-
     properties = ic.getProperties()
     identity = properties.getPropertyWithDefault(
         'Spotifice.MediaRender.Identity',  str(uuid.uuid1()))
+    renew_secs = float(properties.getPropertyWithDefault(
+        'Spotifice.MediaRender.SessionRenewSecs', '60'))
+    servant = MediaRenderI(player, renew_secs)
 
     adapter = ic.createObjectAdapter('Spotifice.MediaRenderAdapter')
     proxy = adapter.add(servant, ic.stringToIdentity(identity))
@@ -166,6 +196,7 @@ def main(ic, player):
     while not ic.isShutdown():
         sleep(0.5)
 
+    servant.shutdown()
     logger.info("Server shutdown.")
 
 

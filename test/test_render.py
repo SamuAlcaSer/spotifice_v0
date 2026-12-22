@@ -1,4 +1,5 @@
 from pathlib import Path
+from time import sleep
 
 from media_provider import main as provider_main
 from media_render import Spotifice
@@ -9,6 +10,7 @@ from gst_player import GstPlayer
 
 from .authutil import make_users_file
 from .icetest import IceTestCase
+from .timeutil import wait_until
 
 MEDIA = Path('test/media')
 
@@ -19,6 +21,12 @@ class TestRender(IceTestCase):
     render_port = 10001
     render_identity = 'mediaRender0'
 
+    def extra_provider_props(self):
+        return {}
+
+    def extra_render_props(self):
+        return {}
+
     def setUp(self):
         provider_props = {
             'Spotifice.MediaProviderAdapter.Endpoints': f'tcp -p {self.provider_port}',
@@ -26,6 +34,7 @@ class TestRender(IceTestCase):
             'Spotifice.MediaProvider.UsersFile': str(make_users_file(self)),
             'Spotifice.MediaProvider.Identity': self.provider_identity
         }
+        provider_props.update(self.extra_provider_props())
         provider_strprx = f'{self.provider_identity}:tcp -p {self.provider_port} -t 500'
         self.create_server(provider_main, provider_props)
 
@@ -37,6 +46,7 @@ class TestRender(IceTestCase):
             'Spotifice.MediaRenderAdapter.Endpoints': f'tcp -p {self.render_port}',
             'Spotifice.MediaRender.Identity': self.render_identity
         }
+        render_props.update(self.extra_render_props())
         render_strprx = f'{self.render_identity}:tcp -p {self.render_port} -t 500'
         self.create_server(render_main, render_props, player)
 
@@ -166,3 +176,47 @@ class SessionTestsBase(TestRender):
 
         with self.assertRaises(Spotifice.BadReference):
             self.sut.play()
+
+
+# --- Renovación de la sesión (ejercicio 4) ---
+
+SESSION_TIMEOUT = 1  # segundos (en el provider)
+SESSION_RENEW = 0.3  # segundos (en el render)
+
+
+class SessionLeaseTestsBase(TestRender):
+    def extra_provider_props(self):
+        return {'Spotifice.MediaProvider.SessionTimeoutSecs': str(SESSION_TIMEOUT)}
+
+    def extra_render_props(self):
+        return {'Spotifice.MediaRender.SessionRenewSecs': str(SESSION_RENEW)}
+
+    def test_bound_render_keeps_its_session_alive(self):
+        self.bind()
+
+        sleep(2 * SESSION_TIMEOUT)  # el doble del plazo, sin tocar nada
+
+        self.assertTrue(self.provider.is_valid_session(self.session))
+
+    def test_unbound_render_lets_the_session_expire(self):
+        self.bind()
+        self.sut.unbind_media_provider()
+
+        self.assertTrue(wait_until(
+            lambda: not self.provider.is_valid_session(self.session)))
+
+    def test_render_unbinds_when_its_session_disappears(self):
+        self.bind()
+        self.session.close()
+
+        def unbound():
+            try:
+                self.sut.play()
+            except Spotifice.BadReference as e:
+                return e.reason == "No MediaProvider bound"
+            except Spotifice.TrackError:
+                return False  # todavía vinculado: aún no ha detectado que la sesión no existe
+
+            return False
+
+        self.assertTrue(wait_until(unbound))

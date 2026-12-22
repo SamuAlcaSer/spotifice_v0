@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 from pathlib import Path
+from time import monotonic, sleep
 
 import Ice
 from media_provider import Spotifice, main
@@ -7,6 +8,7 @@ from metadata import identify
 
 from .authutil import make_users_file
 from .icetest import IceTestCase
+from .timeutil import wait_until
 
 MEDIA = Path('test/media')
 
@@ -17,6 +19,9 @@ class TestProvider(IceTestCase):
     render_port = 10001
     render_identity = 'mediaRender0'
 
+    def extra_provider_props(self):
+        return {}
+
     def setUp(self):
         provider_props = {
             'Spotifice.MediaProviderAdapter.Endpoints': f'tcp -p {self.provider_port}',
@@ -24,6 +29,7 @@ class TestProvider(IceTestCase):
             'Spotifice.MediaProvider.UsersFile': str(make_users_file(self)),
             'Spotifice.MediaProvider.Identity': self.provider_identity
         }
+        provider_props.update(self.extra_provider_props())
         provider_strprx = f'{self.provider_identity}:tcp -p {self.provider_port} -t 500'
         self.create_server(main, provider_props)
         self.sut = self.create_proxy(provider_strprx, Spotifice.MediaProviderPrx)
@@ -184,3 +190,104 @@ class SecureStreamManagerTestsBase(TestProvider):
 
         with self.assertRaises(Ice.ObjectNotExistException):
             session.open_stream(self.sut.get_all_tracks()[0].id)
+
+
+# --- Caducidad de sesiones (ejercicio 4) ---
+
+SESSION_TIMEOUT = 1  # segundos
+
+
+class SessionLeaseTestsBase(TestProvider):
+    def extra_provider_props(self):
+        return {'Spotifice.MediaProvider.SessionTimeoutSecs': str(SESSION_TIMEOUT)}
+
+    def exists(self, session):
+        try:
+            session.ice_ping()
+            return True
+        except Ice.ObjectNotExistException:
+            return False
+
+    def keep_busy(self, seconds, operation):
+        """Ejecuta operation() cada cuarto de plazo durante 'seconds' segundos."""
+        end = monotonic() + seconds
+        while monotonic() < end:
+            operation()
+            sleep(SESSION_TIMEOUT / 4)
+
+    # --- is_alive / is_valid_session ---
+
+    def test_new_session_is_alive(self):
+        session = self.authenticate()
+
+        self.assertTrue(session.is_alive())
+        self.assertTrue(self.sut.is_valid_session(session))
+
+    def test_is_valid_session_null(self):
+        with self.assertRaises(Spotifice.BadReference):
+            self.sut.is_valid_session(None)
+
+    def test_is_valid_session_closed_session(self):
+        session = self.authenticate()
+        session.close()
+
+        self.assertFalse(self.sut.is_valid_session(session))
+
+    def test_is_valid_session_unknown_session(self):
+        ghost = self.client_ic.stringToProxy(f'ghost:tcp -p {self.provider_port}')
+        ghost = Spotifice.SecureStreamManagerPrx.uncheckedCast(ghost)
+
+        self.assertFalse(self.sut.is_valid_session(ghost))
+
+    # --- Caducidad ---
+
+    def test_inactive_session_expires(self):
+        session = self.authenticate()
+
+        self.assertTrue(wait_until(lambda: not self.sut.is_valid_session(session)))
+        self.assertTrue(wait_until(lambda: not self.exists(session)))
+
+    def test_expired_session_is_closed_like_close(self):
+        session = self.authenticate()
+        wait_until(lambda: not self.exists(session))
+
+        with self.assertRaises(Ice.ObjectNotExistException):
+            session.get_user_info()
+
+    def test_renew_keeps_the_session_alive(self):
+        session = self.authenticate()
+
+        self.keep_busy(2 * SESSION_TIMEOUT, session.renew)
+
+        self.assertTrue(session.is_alive())
+        self.assertTrue(self.sut.is_valid_session(session))
+
+    def test_streaming_keeps_the_session_alive(self):
+        session = self.authenticate()
+        session.open_stream(identify(MEDIA / '4s.mp3'))
+
+        self.keep_busy(2 * SESSION_TIMEOUT, lambda: session.get_chunk(256))
+
+        self.assertTrue(session.is_alive())
+
+    def test_get_user_info_and_is_alive_do_not_renew(self):
+        session = self.authenticate()
+
+        def expired():
+            try:
+                session.get_user_info()
+                session.is_alive()
+                return False
+            except Ice.ObjectNotExistException:
+                return True
+
+        self.assertTrue(wait_until(expired, timeout=3 * SESSION_TIMEOUT, interval=0.1))
+
+    def test_sessions_expire_independently(self):
+        idle = self.authenticate('user', 'secret')
+        active = self.authenticate('jdoe', 'jdoe123')
+
+        self.keep_busy(1.8 * SESSION_TIMEOUT, active.renew)
+
+        self.assertFalse(self.sut.is_valid_session(idle))
+        self.assertTrue(self.sut.is_valid_session(active))

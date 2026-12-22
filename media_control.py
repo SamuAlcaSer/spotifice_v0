@@ -5,7 +5,7 @@ from time import sleep
 
 import Ice
 
-Ice.loadSlice(f'-I{Ice.getSliceDir()} spotifice_v3.ice')
+Ice.loadSlice(f'-I{Ice.getSliceDir()} spotifice_v4.ice')
 import Spotifice  # type: ignore # noqa: E402
 
 
@@ -39,14 +39,10 @@ def main(ic):
         print("No tracks found.")
         return
 
-    try:
-        provider.authenticate(render, 'user', 'wrong-password')
-    except Spotifice.AuthError as e:
-        print(f"Authentication rejected (as expected): {e.reason}")
-
     stream_mng = provider.authenticate(render, 'user', 'secret')
     info = stream_mng.get_user_info()
     print(f"Authenticated as {info.fullname} <{info.email}>")
+    print(f"Session valid: {provider.is_valid_session(stream_mng)}")
 
     render.bind_media_provider(provider, stream_mng)
     render.stop()
@@ -59,8 +55,11 @@ def main(ic):
     render.stop()
     render.unbind_media_provider()
 
+    stream_mng.renew()
+    print(f"Session alive after renew(): {stream_mng.is_alive()}")
+
     stream_mng.close()
-    print("Session closed")
+    print(f"Session closed. Valid now: {provider.is_valid_session(stream_mng)}")
 
 
 if __name__ == '__main__':

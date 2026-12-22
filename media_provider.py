@@ -11,7 +11,7 @@ import uuid
 from collections import namedtuple
 from datetime import datetime, timezone
 from pathlib import Path
-from time import sleep
+from time import monotonic, sleep
 
 import Ice
 from Ice import identityToString as id2str
@@ -19,7 +19,7 @@ from Ice import identityToString as id2str
 import metadata
 from gst_transcoder import GstTranscoder
 
-Ice.loadSlice(f'-I{Ice.getSliceDir()} spotifice_v3.ice')
+Ice.loadSlice(f'-I{Ice.getSliceDir()} spotifice_v4.ice')
 import Spotifice  # type: ignore # noqa: E402
 
 logging.basicConfig(level=logging.INFO)
@@ -61,7 +61,7 @@ class StreamedFile:
 
 
 class SecureStreamManagerI(Spotifice.SecureStreamManager):
-    """Sesión de un usuario autenticado. Hay un objeto como este por cada authenticate()."""
+    """Sesión de un usuario autenticado, con un alquiler (lease) que caduca."""
 
     def __init__(self, provider, user_info, render_id):
         self.provider = provider
@@ -69,53 +69,84 @@ class SecureStreamManagerI(Spotifice.SecureStreamManager):
         self.render_id = id2str(render_id)
         self.stream = None  # StreamedFile del flujo abierto (o None)
 
-    # ---- Session ----
-    def get_user_info(self, current=None):
-        return self.user_info
+        # los rellena provider.open_session() al registrar la sesión
+        self.adapter = None
+        self.identity = None
 
-    def close(self, current=None):
-        self.close_stream(current)
-        current.adapter.remove(current.id)  # a partir de aquí el objeto ya no existe
-        logger.info(f"Session closed for user '{self.user_info.username}'")
+        self.last_activity = monotonic()
 
-    # ---- SecureStreamManager ----
-    def open_stream(self, track_id, current=None):
-        track = self.provider.get_track(track_id)
+    # ---- Alquiler (lease) ----
+    def touch(self):
+        self.last_activity = monotonic()
 
-        self.close_stream(current)
-        self.stream = StreamedFile(track.info, track.path)
+    def is_expired(self):
+        return monotonic() - self.last_activity > self.provider.session_timeout
 
-        logger.info("Open stream for track '{}' on render '{}'".format(
-            track.info.title, self.render_id))
-
-    def close_stream(self, current=None):
+    def release_stream(self):
+        """Cierra el flujo abierto (si lo hay). Uso interno."""
         if self.stream:
             self.stream.close()
             self.stream = None
             logger.info(f"Closed stream for render '{self.render_id}'")
 
+    # ---- Session ----
+    def get_user_info(self, current=None):
+        return self.user_info  # no renueva el alquiler
+
+    def close(self, current=None):
+        self.provider.close_session(self)
+
+    def is_alive(self, current=None):
+        return not self.is_expired()  # no renueva el alquiler
+
+    def renew(self, current=None):
+        self.touch()
+
+    # ---- SecureStreamManager ----
+    def open_stream(self, track_id, current=None):
+        self.touch()
+
+        with self.provider.lock:
+            track = self.provider.get_track(track_id)
+
+            self.release_stream()
+            self.stream = StreamedFile(track.info, track.path)
+
+        logger.info("Open stream for track '{}' on render '{}'".format(
+            track.info.title, self.render_id))
+
+    def close_stream(self, current=None):
+        with self.provider.lock:
+            self.release_stream()
+
     def get_chunk(self, chunk_size, current=None):
-        if self.stream is None:
-            raise Spotifice.StreamError(self.render_id, "No open stream for render")
+        self.touch()
 
-        try:
-            data = self.stream.read(chunk_size)
-            if not data:
-                logger.info(f"Track exhausted: '{self.stream.track.title}'")
-                self.close_stream(current)
-            return data
+        with self.provider.lock:
+            if self.stream is None:
+                raise Spotifice.StreamError(self.render_id, "No open stream for render")
 
-        except Exception as e:
-            raise Spotifice.IOError(
-                self.stream.track.id, f"Error reading file: {e}")
+            try:
+                data = self.stream.read(chunk_size)
+                if not data:
+                    logger.info(f"Track exhausted: '{self.stream.track.title}'")
+                    self.release_stream()
+                return data
+
+            except Exception as e:
+                raise Spotifice.IOError(
+                    self.stream.track.id, f"Error reading file: {e}")
 
 
 class MediaProviderI(Spotifice.MediaProvider):
-    def __init__(self, media_dir, users_file='users.json'):
+    def __init__(self, media_dir, users_file='users.json', session_timeout=300):
         self.media_dir = Path(media_dir)
         self.users_file = Path(users_file)
+        self.session_timeout = session_timeout  # segundos
         self.tracks = {}  # track_id -> LocalTrack
         self.users = {}  # username -> User
+        self.sessions = {}  # identidad (str) -> SecureStreamManagerI
+        self.lock = threading.RLock()  # protege sesiones y flujos
         self.load_media()
         self.load_users()
 
@@ -178,6 +209,42 @@ class MediaProviderI(Spotifice.MediaProvider):
 
         return User(info, entry["salt"], entry["digest"])
 
+    # ---- Registro de sesiones ----
+    def open_session(self, user_info, render_id, adapter):
+        """Crea una sesión nueva, la registra y devuelve su proxy."""
+        servant = SecureStreamManagerI(self, user_info, render_id)
+        proxy = adapter.addWithUUID(servant)  # un objeto nuevo por cada sesión
+
+        servant.adapter = adapter
+        servant.identity = proxy.ice_getIdentity()
+        with self.lock:
+            self.sessions[id2str(servant.identity)] = servant
+
+        return proxy
+
+    def close_session(self, session):
+        """Cierra una sesión (por close() o por caducidad): el objeto desaparece."""
+        with self.lock:
+            session.release_stream()
+
+            if self.sessions.pop(id2str(session.identity), None) is None:
+                return  # ya estaba cerrada
+
+            try:
+                session.adapter.remove(session.identity)
+            except Ice.ObjectAdapterDeactivatedException:
+                pass
+
+        logger.info(f"Session closed for user '{session.user_info.username}'")
+
+    def expire_sessions(self):
+        """Cierra las sesiones cuyo alquiler ha caducado. Se invoca periódicamente."""
+        with self.lock:
+            for session in list(self.sessions.values()):
+                if session.is_expired():
+                    logger.info(f"Session of user '{session.user_info.username}' expired")
+                    self.close_session(session)
+
     # ---- MusicLibrary (pública) ----
     def get_all_tracks(self, current=None):
         return [each.info for each in self.tracks.values()]
@@ -195,11 +262,18 @@ class MediaProviderI(Spotifice.MediaProvider):
             logger.warning(f"Authentication failed for user '{username}'")
             raise Spotifice.AuthError(username, "Invalid credentials")
 
-        servant = SecureStreamManagerI(self, user.info, media_render.ice_getIdentity())
-        proxy = current.adapter.addWithUUID(servant)  # un objeto nuevo por cada sesión
+        proxy = self.open_session(user.info, media_render.ice_getIdentity(), current.adapter)
         logger.info(f"User '{username}' authenticated")
 
         return Spotifice.SecureStreamManagerPrx.uncheckedCast(proxy)
+
+    def is_valid_session(self, session, current=None):
+        if session is None:
+            raise Spotifice.BadReference(reason="Invalid session reference")
+
+        with self.lock:
+            servant = self.sessions.get(id2str(session.ice_getIdentity()))
+            return servant is not None and not servant.is_expired()
 
 
 def shutdown_on_interrupt(ic):
@@ -221,7 +295,9 @@ def main(ic):
         'Spotifice.MediaProvider.Content', 'media')
     users_file = properties.getPropertyWithDefault(
         'Spotifice.MediaProvider.UsersFile', 'users.json')
-    servant = MediaProviderI(Path(media_dir), Path(users_file))
+    session_timeout = float(properties.getPropertyWithDefault(
+        'Spotifice.MediaProvider.SessionTimeoutSecs', '300'))
+    servant = MediaProviderI(Path(media_dir), Path(users_file), session_timeout)
 
     adapter = ic.createObjectAdapter("Spotifice.MediaProviderAdapter")
     proxy = adapter.add(servant, ic.stringToIdentity(identity))
@@ -229,8 +305,11 @@ def main(ic):
 
     adapter.activate()
 
+    # El provider revisa las sesiones periódicamente, aunque no reciba invocaciones
+    interval = max(0.05, min(0.5, session_timeout / 4))
     while not ic.isShutdown():
-        sleep(0.5)
+        servant.expire_sessions()
+        sleep(interval)
 
     logger.info("Server shutdown")
 
